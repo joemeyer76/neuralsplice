@@ -1,0 +1,111 @@
+--- a/cmake/model_libs.cmake
++++ b/cmake/model_libs.cmake
+@@ -69,6 +69,18 @@
+ target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
+ target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+ target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
++
++set(BASALT_NEURALSPLICE_DIR "" CACHE PATH "Optional path to NeuralSplice layer-splice/native/basalt")
++if(NOT BASALT_NEURALSPLICE_DIR STREQUAL "")
++  get_filename_component(_ns_dir "${BASALT_NEURALSPLICE_DIR}" ABSOLUTE)
++  if(NOT EXISTS "${_ns_dir}/worker.cpp" OR NOT EXISTS "${_ns_dir}/../lsp1.c")
++    message(FATAL_ERROR "BASALT_NEURALSPLICE_DIR must contain worker.cpp beside the native LSP1 sources")
++  endif()
++  target_sources(model_qwen4exp PRIVATE "${_ns_dir}/worker.cpp" "${_ns_dir}/../lsp1.c")
++  target_include_directories(model_qwen4exp PRIVATE "${_ns_dir}/..")
++  target_compile_features(model_qwen4exp PRIVATE c_std_11)
++  target_compile_definitions(model_qwen4exp PRIVATE BASALT_NEURALSPLICE_WORKER=1)
++endif()
+ find_program(_qwen4exp_cuobjdump NAMES cuobjdump
+   HINTS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH NO_CACHE)
+ if(_qwen4exp_cuobjdump)
+--- a/src/models/qwen4exp/serve/serve.cpp
++++ b/src/models/qwen4exp/serve/serve.cpp
+@@ -8,6 +8,19 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "../../../program/serve/session_engine.hpp"
+ #include "session.hpp"
++
++#ifdef BASALT_NEURALSPLICE_WORKER
++#include <cstdlib>
++#include <exception>
++#include <functional>
++#include <memory>
++#include <string_view>
++#include <vector>
++
++int neuralsplice_basalt_worker(
++    std::function<std::unique_ptr<basalt::model::ModelSession>()> make_session,
++    int n_vocab, int64_t max_context, const std::vector<int32_t>& eog_ids);
++#endif
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
+@@ -340,6 +353,67 @@
+         return rc;
+     }
+     loan_return_ready_ = true;
++#ifdef BASALT_NEURALSPLICE_WORKER
++    const char* worker = std::getenv("NEURALSPLICE_BASALT_WORKER");
++    if (worker != nullptr && std::string_view(worker) == "1") {
++        if (n != 1 || stages.size() != 1 || o.gpus.mode != basalt::program::GpuMode::Split ||
++            o.max_context < 4 || n_vocab <= 0 || o.eos_ids.empty()) {
++            basalt::log::error("basalt neuralsplice",
++                "requires a Qwen4 two-card layer split, one slot, valid context and model EOS IDs");
++            at_exit();
++            return 2;
++        }
++        std::vector<int32_t> eog_ids;
++        for (const auto id : o.eos_ids) {
++            if (id < 0 || id >= n_vocab) {
++                basalt::log::error("basalt neuralsplice", "invalid model EOS ID");
++                at_exit();
++                return 2;
++            }
++            eog_ids.push_back(static_cast<int32_t>(id));
++        }
++
++        // The GPU allocations belong to this engine. Only one Session may reference
++        // slot 0 at a time; the worker must drop its old handle before calling again.
++        // Drain deferred work and reset both cards before exposing a fresh slot.
++        started.sessions.clear();
++        bool prepared = false;
++        auto make_session = [this, &prepared]() -> std::unique_ptr<basalt::model::ModelSession> {
++            std::string error;
++            if (!kv_drain(error)) {
++                basalt::log::error("basalt neuralsplice", "cannot drain slot: %s", error.c_str());
++                return nullptr;
++            }
++            solo_leave(error);
++            if (!error.empty() || !zero_slot(0, error)) {
++                basalt::log::error("basalt neuralsplice", "cannot reset slot: %s", error.c_str());
++                return nullptr;
++            }
++            auto next = std::make_unique<Session>(*this, 0);
++            next->reset();
++            if (!prepared) {
++                const auto result = next->prepare();
++                if (!result.ok()) {
++                    basalt::log::error("basalt neuralsplice", "cannot prepare slot: %s", result.message.c_str());
++                    return nullptr;
++                }
++                prepared = true;
++            }
++            return next;
++        };
++        int code = 1;
++        try {
++            // Basalt holds two cells beyond the prompt's position limit.
++            code = ::neuralsplice_basalt_worker(make_session, n_vocab, o.max_context - 2, eog_ids);
++        } catch (const std::exception& error) {
++            basalt::log::error("basalt neuralsplice", "worker failed: %s", error.what());
++        } catch (...) {
++            basalt::log::error("basalt neuralsplice", "worker failed");
++        }
++        at_exit();
++        return code;
++    }
++#endif
+     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
+     at_exit();
+     return code;
