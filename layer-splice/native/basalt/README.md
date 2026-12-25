@@ -1,8 +1,8 @@
 # Experimental native Basalt worker
 
-This branch is a source-only prototype, not a release or an acceleration claim. See [dual-RTX 5080 validation](VALIDATION.md) for the live CUDA results. It links a local LSP1 worker into Basalt's own Qwen4 engine startup instead of sending HTTP requests to an existing Basalt server. Basalt still owns both GPUs and places layers, KV and recurrent state. The bridge initially accepts only Qwen4's whole-model two-card layer split, one local session, greedy raw token IDs, full reset and end of session. It will not silently accept sampling, export, partial commits, saved roots, vision or other unimplemented operations. It is not wired into automatic NeuralSplice discovery or end-user HTTP chat.
+This branch is a source-only prototype, not a release or an acceleration claim. It links a local LSP1 worker into Basalt's own Qwen4 engine startup instead of sending HTTP requests to an existing Basalt server. Basalt still owns both GPUs and places layers, KV and recurrent state. The bridge initially accepts only Qwen4's whole-model two-card layer split, one local session, greedy raw token IDs, full reset and end of session. It will not silently accept sampling, export, partial commits, saved roots, vision or other unimplemented operations. It is not wired into automatic NeuralSplice discovery or end-user HTTP chat.
 
-The optional history drafter proposes only tokens from a matching suffix. The target verifies one row at a time and commits only rows it actually evaluated. The correction token is never ingested early. This validates an integration seam, not a faster batched verifier.
+The optional history drafter proposes tokens from a matching suffix. The default remains one-row verification. Opt in with `--history-draft --verify-width 4` to pass candidate rows to Basalt's native verifier together and commit only the matching prefix plus the anchor. The next visible token comes from the target and is not ingested until the next round. This internal prefix commit does not enable the external LSP1 partial-commit command.
 
 ## Pins and opt-in build
 
@@ -41,8 +41,8 @@ python3 "$worker/parity_smoke.py" --prompt-ids 1,2,3 --tokens 32 --k 3 --startup
     --model /absolute/path/to/Qwen4-pack.basalt --gpu 0,1 --n-ctx 2048 --history-draft
 ```
 
-The script checks plain versus managed raw greedy IDs and that a second full reset produces the original sequence. It is a smoke test, not comparison to unpatched Basalt. Before promotion, verify both GPUs and per-card placement, compare against **unpatched Basalt at the same revision** with the same pack/split/KV settings, and add mixed-prompt exact-token tests. Compare TTFT, decode rate and working memory separately. A separate batched verifier and explicit rollback certification would be needed before claiming a Neural Reflex speedup.
+The smoke test checks plain vs. managed greedy IDs and a full reset. For an interleaved decoding benchmark, replace `parity_smoke.py` with `benchmark_windows.py`, use `--tokens 128` for the harness, and add `--verify-width 4` to the launcher. The harness reports first-token and decode times separately and counts offered, accepted, and evaluated rows. The first plain run can include graph capture; compare warm runs and check the exact IDs before interpreting time. See [VALIDATION.md](VALIDATION.md) for the measurements and limits.
 
-**Verified for this prototype:** patch applies cleanly at the pin; host-only mailbox, reset, and managed-round tests pass; the full CUDA build and narrow live dual-GPU raw-token parity passed under WSL. **Not verified:** native Windows execution, production/Hermes compatibility, batched verification, or a speedup. No binaries, model weights, benchmark prompts from users, or machine configurations ship with this branch.
+No binaries, model weights, private prompts or machine configurations ship with this prototype.
 
 Licensing: new NeuralSplice adapter code follows the repository's Apache-2.0 license. The downstream patch includes Basalt context; see [Basalt's MIT license](https://github.com/jesdga95/basalt/blob/v0.8.0/LICENSE) and the included license notice.

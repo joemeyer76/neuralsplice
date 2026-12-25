@@ -9,5 +9,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
     -I "$basalt/include" -I "$here/.." \
     "$here/worker.cpp" "$here/test_worker.cpp" "$tmp/lsp1.o" -o "$tmp/worker"
-PYTHONDONTWRITEBYTECODE=1 "${PYTHON:-python3}" "$here/parity_smoke.py" \
+for width in 1 4; do
+NEURALSPLICE_LSP1_VERIFY_WIDTH=$width PYTHONDONTWRITEBYTECODE=1 "${PYTHON:-python3}" "$here/parity_smoke.py" \
     --prompt-ids 1,2,3,1,2,3 --tokens 32 --startup-seconds 15 -- "$tmp/worker"
+done

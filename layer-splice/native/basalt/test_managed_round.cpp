@@ -112,10 +112,28 @@ int main() {
             state = (state * 13 + token * 3 + static_cast<Id>(pos) * 7) % 101;
             return state;
         }
+        std::vector<Id> states;
+        void verify(const std::vector<std::int32_t> &input, std::vector<std::int32_t> &picks, std::size_t pos) {
+            expect(pos == position, "batched window starts at stale position");
+            StatefulTarget staged;
+            staged.state = state;
+            staged.position = position;
+            states.clear();
+            for (std::size_t i = 0; i < input.size(); ++i) {
+                picks[i] = static_cast<std::int32_t>(staged.decode(static_cast<Id>(input[i]), pos + i));
+                states.push_back(staged.state);
+            }
+        }
+        void keep(int count) {
+            expect(count > 0 && static_cast<std::size_t>(count) <= states.size(), "invalid commit prefix");
+            position += static_cast<std::size_t>(count);
+            state = states[static_cast<std::size_t>(count) - 1];
+            states.clear();
+        }
         bool is_eog(Id id) const { return id == 100; }
     };
     for (Id first = 0; first < 100; ++first) {
-        StatefulTarget baseline, managed;
+        StatefulTarget baseline, managed, batched;
         Id anchor = first;
         std::size_t pos = 0;
         while (pos < 80) {
@@ -133,6 +151,14 @@ int main() {
             }
             const auto round = nsb::run_greedy_round(
                 managed, {anchor, k, pos, 80, 101}, draft.data(), draft.size());
+            const auto batch = nsb::run_batched_round(
+                batched, {anchor, k, pos, 80, 101}, draft.data(), draft.size(), 17);
+            expect(batch.tokens == round.tokens && batch.next_pos == round.next_pos &&
+                   batch.eog_ordinal == round.eog_ordinal && batch.stats.rows == draft.size() + 1 &&
+                   batch.stats.accepted == round.stats.accepted && batch.stats.draft_us == 17,
+                   "batched and serial window output or counters differ");
+            expect(batched.state == managed.state && batched.position == managed.position,
+                   "batch commit did not roll back rejected rows");
             for (const Id output : round.tokens) {
                 expect(baseline.decode(anchor, pos++) == output,
                        "managed sequence disagreed with stateful greedy baseline");

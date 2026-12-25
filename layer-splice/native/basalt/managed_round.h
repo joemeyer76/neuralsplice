@@ -35,16 +35,7 @@ struct RoundResult {
     RoundStats stats;
 };
 
-// Greedy only: Backend::decode(token,pos) commits exactly one input row and
-// returns the native target's greedy next ID, not a sampled or draft ID.
-// Backend::is_eog(id) identifies stop IDs (the worker can disable this in
-// ignore-EOS mode). The call starts with valid target state through pos-1.
-// On any error thrown after the first decode, the caller must discard/reset
-// the session rather than continue with an unknown partially mutated state.
-template <class Backend>
-RoundResult run_greedy_round(Backend &target, const Request &req,
-                            const std::uint32_t *proposals, std::size_t offered,
-                            std::uint32_t draft_us = 0) {
+inline void validate_round(const Request &req, const std::uint32_t *proposals, std::size_t offered) {
     if (req.vocab == 0 || req.anchor >= req.vocab || req.pos >= req.ctx ||
         req.k >= req.ctx - req.pos || offered > req.k ||
         offered > max_proposals || (offered != 0 && proposals == nullptr)) {
@@ -55,6 +46,63 @@ RoundResult run_greedy_round(Backend &target, const Request &req,
             throw std::invalid_argument("Basalt draft token outside vocabulary");
         }
     }
+
+}
+
+inline std::uint32_t elapsed_us(std::chrono::steady_clock::time_point start) {
+    using Micros = std::chrono::microseconds;
+    const auto elapsed = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now() - start).count();
+    return static_cast<std::uint32_t>(std::min<Micros::rep>(elapsed, std::numeric_limits<std::uint32_t>::max()));
+}
+
+// Verify all candidate rows in one native window, then keep only the anchor
+// and its matching, non-stop prefix. The final prediction is not yet in KV.
+template <class Backend>
+RoundResult run_batched_round(Backend &target, const Request &req,
+                              const std::uint32_t *proposals, std::size_t offered, std::uint32_t draft_us) {
+    validate_round(req, proposals, offered);
+    std::vector<std::int32_t> input, picks(offered + 1, -1);
+    input.reserve(offered + 1);
+    input.push_back(static_cast<std::int32_t>(req.anchor));
+    for (std::size_t i = 0; i < offered; ++i) input.push_back(static_cast<std::int32_t>(proposals[i]));
+
+    RoundResult out;
+    out.stats.offered = static_cast<std::uint32_t>(offered);
+    out.stats.rows = static_cast<std::uint32_t>(input.size());
+    out.stats.draft_us = draft_us;
+    const auto start = std::chrono::steady_clock::now();
+    target.verify(input, picks, req.pos);
+    for (std::size_t i = 0; i < picks.size(); ++i) {
+        if (picks[i] < 0 || static_cast<std::uint32_t>(picks[i]) >= req.vocab)
+            throw std::runtime_error("Basalt target token outside vocabulary");
+        const auto pick = static_cast<std::uint32_t>(picks[i]);
+        out.tokens.push_back(pick);
+        if (target.is_eog(pick)) {
+            out.eog_ordinal = static_cast<std::uint32_t>(out.tokens.size());
+            break;
+        }
+        if (i == offered || pick != proposals[i]) break;
+        ++out.stats.accepted;
+    }
+    out.stats.verify_us = elapsed_us(start);
+    const auto commit_start = std::chrono::steady_clock::now();
+    target.keep(static_cast<int>(out.tokens.size()));
+    out.stats.commit_us = elapsed_us(commit_start);
+    out.next_pos = req.pos + out.tokens.size();
+    return out;
+}
+
+// Greedy only: Backend::decode(token,pos) commits exactly one input row and
+// returns the native target's greedy next ID, not a sampled or draft ID.
+// Backend::is_eog(id) identifies stop IDs (the worker can disable this in
+// ignore-EOS mode). The call starts with valid target state through pos-1.
+// On any error thrown after the first decode, the caller must discard/reset
+// the session rather than continue with an unknown partially mutated state.
+template <class Backend>
+RoundResult run_greedy_round(Backend &target, const Request &req,
+                            const std::uint32_t *proposals, std::size_t offered,
+                            std::uint32_t draft_us = 0) {
+    validate_round(req, proposals, offered);
 
     RoundResult out;
     out.tokens.reserve(offered + 1);

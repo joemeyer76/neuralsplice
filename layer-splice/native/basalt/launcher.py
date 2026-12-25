@@ -20,11 +20,14 @@ def config(argv=None):
     p.add_argument("--chan-in", required=True)
     p.add_argument("--chan-out", required=True)
     p.add_argument("--ready-file", type=Path)
-    p.add_argument("--history-draft", action="store_true", help="Experimental history proposals; verification is still serial")
+    p.add_argument("--history-draft", action="store_true", help="Experimental history proposals")
+    p.add_argument("--verify-width", type=int, choices=range(1, 5), default=1)
     p.add_argument("--layers", choices=["0:-1"], default="0:-1")
     p.add_argument("--first", action="store_true")
     p.add_argument("--last", action="store_true")
     a = p.parse_args(argv)
+    if a.verify_width > 1 and not a.history_draft:
+        p.error("--verify-width >1 requires --history-draft")
     if not _CARDS.fullmatch(a.gpu) or len(set(map(int, a.gpu.split(",")))) != 2:
         p.error("--gpu must name two distinct cards")
     if not (1 <= a.n_ctx <= 262144):
@@ -44,11 +47,12 @@ def command(a):
                NEURALSPLICE_LSP1_IN=a.chan_in, NEURALSPLICE_LSP1_OUT=a.chan_out)
     env.pop("NEURALSPLICE_LSP1_READY_FILE", None)
     env["NEURALSPLICE_LSP1_HISTORY_DRAFT"] = "1" if a.history_draft else "0"
+    env["NEURALSPLICE_LSP1_VERIFY_WIDTH"] = str(a.verify_width)
     if a.ready_file:
         env["NEURALSPLICE_LSP1_READY_FILE"] = str(a.ready_file.absolute())
     opts = [str(a.basalt.resolve()), "--model", str(a.model.resolve()), "--serve",
             "--gpu", a.gpu, "--gpu-mode", "split", "--max-running", "1",
-            "--max-context", str(a.n_ctx), "--spec", "1", "--kv", "int8",
+            "--max-context", str(a.n_ctx), "--spec", str(a.verify_width), "--suffix-draft", "0", "--kv", "int8",
             "--prompt-cache", "0", "--conversation-cache-slots", "0"]
     return opts, env
 

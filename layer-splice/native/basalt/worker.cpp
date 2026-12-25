@@ -77,11 +77,25 @@ struct Backend {
         const auto status = session.decode_window(req);
         if (!status.ok()) throw std::runtime_error("Basalt decode refused: " + status.message);
         if (next < 0 || static_cast<uint32_t>(next) >= vocab) throw std::runtime_error("Basalt returned invalid token");
+        keep(1);
+        return static_cast<uint32_t>(next);
+    }
+
+    void verify(const std::vector<int32_t> &input, std::vector<int32_t> &picks, size_t position) {
+        basalt::model::DecodeRequest req{};
+        req.tokens = input.data();
+        req.n_tokens = static_cast<int>(input.size());
+        req.pos = static_cast<int64_t>(position);
+        req.row_tokens = picks.data();
+        const auto status = session.decode_window(req);
+        if (!status.ok()) throw std::runtime_error("Basalt batched decode refused: " + status.message);
+    }
+
+    void keep(int count) {
         Session * slots[] = {&session};
-        const int kept[] = {1};
+        const int kept[] = {count};
         const auto commit = session.decode_kept(slots, kept, 1);
         if (!commit.ok()) throw std::runtime_error("Basalt commit refused: " + commit.message);
-        return static_cast<uint32_t>(next);
     }
 
     bool is_eog(uint32_t id) const {
@@ -116,6 +130,10 @@ int neuralsplice_basalt_worker(Factory make_session, int n_vocab, int64_t max_co
         const auto vocab = static_cast<uint32_t>(n_vocab);
         size_t pos = 0;
         const bool draft = from_env("NEURALSPLICE_LSP1_HISTORY_DRAFT", false) == "1";
+        const auto batch = from_env("NEURALSPLICE_LSP1_VERIFY_WIDTH", false);
+        if (!batch.empty() && (batch.size() != 1 || batch[0] < '1' || batch[0] > '4'))
+            throw std::runtime_error("verify width must be in 1..4");
+        const auto width = static_cast<size_t>(batch.empty() ? 1 : batch[0] - '0');
         std::vector<uint32_t> history;
         if (draft) history.reserve(ctx);
         ready_file();
@@ -162,14 +180,16 @@ int neuralsplice_basalt_worker(Factory make_session, int n_vocab, int64_t max_co
                     throw std::runtime_error("invalid managed command");
                 const auto k = static_cast<uint32_t>(std::min<size_t>(words[1], ctx - pos > 0 ? ctx - pos - 1 : 0));
                 const auto t0 = std::chrono::steady_clock::now();
-                const auto proposals = draft ? greedy::propose_from_history(history, words[0], k)
+                const auto proposals = draft ? greedy::propose_from_history(history, words[0], width > 1 ? std::min<size_t>(k, width - 1) : k)
                                              : std::vector<uint32_t>{};
                 using Micros = std::chrono::microseconds;
                 const auto elapsed = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now() - t0).count();
                 const auto draft_us = draft ? static_cast<uint32_t>(std::min<Micros::rep>(
                     elapsed, std::numeric_limits<uint32_t>::max())) : 0u;
-                const auto round = greedy::run_greedy_round(backend, {words[0], k, pos, ctx, vocab},
-                                                            proposals.data(), proposals.size(), draft_us);
+                const greedy::Request req{words[0], k, pos, ctx, vocab};
+                const auto round = width > 1 && !proposals.empty()
+                    ? greedy::run_batched_round(backend, req, proposals.data(), proposals.size(), draft_us)
+                    : greedy::run_greedy_round(backend, req, proposals.data(), proposals.size(), draft_us);
                 if (draft) {
                     history.push_back(words[0]);
                     history.insert(history.end(), round.tokens.begin(), round.tokens.begin() + round.stats.accepted);
